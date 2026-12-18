@@ -999,9 +999,11 @@ fn follow(
     let now = time.elapsed_secs();
     if s.leave_after && !s.leave_told && net.at.is_some() {
         // Exit pressed in a hand: told now so nobody deals this seat in again; the hand
-        // is played out before the menu closes [design].
+        // is played out before the menu closes [design]. Keep listening for the table:
+        // the host's last word for the round carries this seat's settling step, which ends
+        // the local hand and lets the menu close.
         s.leave_told = true;
-        net.leave();
+        net.ask(Intent::Leave);
     }
     let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) else { return };
     if !Tables::in_session(tables.as_deref()) {
@@ -1794,5 +1796,37 @@ mod tests {
         let seats: Vec<_> = net.out.iter().filter(|(_, i)| matches!(i, Intent::Seat { .. })).collect();
         assert_eq!(seats.len(), 1);
         assert!(matches!(seats[0].1, Intent::Seat { bet: 8, .. }), "the last one");
+    }
+
+    #[test]
+    fn exit_after_a_bust_keeps_listening_for_the_settling_and_ends_the_hand() {
+        let mut r = Rig::new(500);
+        // Another player is at the table, so the hand goes on after this seat busts.
+        r.host.handle(0.0, 2, T, &Intent::Arrive { casino: 7, min: 5, max: 100, chips: 300 }, &lookup);
+        r.frame(0.1);
+        r.frame(0.1);
+        // Dealt in seat order: player 2 gets 5h 5s, this seat 10h 9c against the dealer's 5c 7d;
+        // the hit draws the 5d: 10 + 9 + 5 = 24, bust.
+        r.host.stack(T, &cards("5h 10h 5c 5s 9c 7d 5d"));
+        r.wait(10);
+        r.press(BlackjackInput::Deal);
+        assert_eq!(r.chips(), 495);
+        r.wait(10);
+        r.press(BlackjackInput::Play(Action::Hit));
+        assert!(r.s().table.waiting);
+        assert_eq!(r.labels(), vec!["Exit Game"], "only leaving while the other plays");
+        r.press(BlackjackInput::Exit);
+        assert!(r.s().leave_after, "the exit waits for the hand to be settled");
+        assert!(r.s().leave_told);
+        assert!(r.app.world().resource::<BlackjackNet>().at.is_some(), "still listening for the table's settling word");
+        assert!(r.host.table(T).unwrap().seat_of(ME).unwrap().leaving, "the host was told this seat is leaving");
+        // The other player finishes; the host's last word still carries this seat's settling.
+        r.other(Intent::Act { action: Action::Stay, chips: 295 });
+        r.wait(10);
+        r.frame(0.1);
+        r.frame(0.1);
+        assert_eq!(r.s().table.phase, Phase::Over, "the local hand is settled and the menu can close");
+        assert_eq!(r.chips(), 495, "the busted stake was not paid back");
+        assert!(r.host.table(T).unwrap().seat_of(ME).is_none(), "the host dropped this seat after its settling word");
     }
 }

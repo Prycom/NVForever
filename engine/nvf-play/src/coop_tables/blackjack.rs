@@ -400,8 +400,15 @@ impl TableHost {
     }
 
     /// The tables that changed, as every game at them is told; an empty table is let go.
+    /// A seat that left during a hand goes with this word (its settling step is in it), and
+    /// is not in the next one.
     pub fn tells(&mut self) -> Vec<(u32, View)> {
-        let out = self.tables.iter_mut().filter_map(|(&id, t)| t.take_dirty().then(|| (id, t.view()))).collect();
+        let out: Vec<(u32, View)> = self.tables.iter_mut().filter_map(|(&id, t)| t.take_dirty().then(|| (id, t.view()))).collect();
+        for &(id, _) in &out {
+            if let Some(t) = self.tables.get_mut(&id) {
+                t.drop_settled_leavers();
+            }
+        }
         self.tables.retain(|_, t| !t.is_empty());
         out
     }
@@ -750,7 +757,12 @@ mod tests {
         assert_eq!(h.table(T).unwrap().phase, Phase::Playing);
         h.gone(|p| p == 0, 2.0);
         assert_eq!(h.table(T).unwrap().phase, Phase::Over, "the dropped player's hand stood, the hand finished");
-        assert!(h.table(T).unwrap().seat_of(1).is_none());
+        let told = h.tells();
+        let v = told.iter().find(|(id, _)| *id == T).map(|(_, v)| v).expect("the round's last view");
+        let left = v.seat(1).expect("the dropped seat is in the settling view");
+        assert!(left.leaving);
+        assert!(matches!(left.steps.last(), Some(Step::Settle { .. })));
+        assert!(h.table(T).unwrap().seat_of(1).is_none(), "dropped after the settling view");
         h.tick(2.0 + TURN_SECONDS * 2.0);
     }
 
@@ -926,8 +938,11 @@ mod tests {
         link(&mut host, &mut [(1, &mut g1)]);
         let v = g1.view().unwrap();
         assert_eq!(v.phase, Phase::Over);
-        assert!(v.seat(2).is_none(), "gone with the round");
-        assert_eq!(v.seats.len(), 2);
+        let left = v.seat(2).expect("the settling word still carries the leaver");
+        assert!(left.leaving);
+        assert!(matches!(left.steps.last(), Some(Step::Settle { .. })));
+        assert_eq!(v.seats.len(), 3);
+        assert!(host.net().host.table(T).unwrap().seat_of(2).is_none(), "dropped after the settling word");
     }
 
     #[test]

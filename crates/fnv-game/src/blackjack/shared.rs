@@ -230,6 +230,12 @@ impl Shared {
         self.advance();
     }
 
+    /// Drop the seats of players who left and whose hand has been settled. The round's last
+    /// view still carries them (their settling step): the host calls this after that view.
+    pub fn drop_settled_leavers(&mut self) {
+        self.seats.retain(|s| !(s.leaving && s.mode == Mode::Seated));
+    }
+
     /// `player` sits for the next hand with `bet` (`chips` carried): between hands only.
     pub fn seat(&mut self, player: u8, bet: u32, chips: u32) -> Result<(), Refusal> {
         if self.phase == Phase::Playing {
@@ -260,6 +266,8 @@ impl Shared {
         if self.phase == Phase::Playing {
             return Err(Refusal::NotNow);
         }
+        // A settled leaver is not dealt into the next hand.
+        self.seats.retain(|s| !s.leaving);
         self.seat_mut(by).ok_or(Refusal::NotNow)?.chips = chips;
         let (min, max) = (self.rules.min_bet, self.rules.max_bet);
         let dealt: Vec<usize> = (0..self.seats.len()).filter(|&i| self.seats[i].chips >= min).collect();
@@ -408,7 +416,8 @@ impl Shared {
             s.log.push(step);
             s.mode = Mode::Seated;
         }
-        self.seats.retain(|s| !s.leaving);
+        // A seat that left mid-hand stays in this round's last view: its settling step is
+        // how that player's game ends its own hand and pays it. The host drops it afterwards.
         self.phase = Phase::Over;
         self.dirty = true;
     }
@@ -585,10 +594,30 @@ mod tests {
         assert!(t.seat_of(1).unwrap().waiting(), "its hand stands");
         t.act(0, Action::Stay, 495, 2.0).unwrap();
         assert_eq!(t.phase, Phase::Over);
-        assert!(t.seat_of(1).is_none(), "gone with the round");
+        // Its hand was played out and paid: the round's last view still carries it, with
+        // the settling step the leaving player's game has not seen yet.
+        let view = t.view();
+        let left = view.seat(1).expect("in the round's last view");
+        assert!(left.leaving);
+        assert!(matches!(left.steps.last(), Some(Step::Settle { .. })), "the settling step ends the view");
         assert!(t.seat_of(0).is_some());
-        // Its hand was played out and paid: the view it was told ended with the settling.
         assert_eq!(t.seat_of(0).unwrap().mode, Mode::Seated, "the next hand's seat");
+        // Told: dropped, so no later view or hand has a seat for it.
+        t.drop_settled_leavers();
+        assert!(t.seat_of(1).is_none(), "gone after the settling was told");
+    }
+
+    #[test]
+    fn a_settled_leaver_is_not_dealt_into_the_next_hand() {
+        let mut t = two("10h 9c 8h 7s 6d 5c", "5h 9d");
+        t.deal(0, 500, 0.0).unwrap();
+        t.leave(1, 1.0);
+        t.act(0, Action::Stay, 495, 2.0).unwrap();
+        assert_eq!(t.phase, Phase::Over);
+        t.stack(&cards("10h 6d 8s 5c"));
+        t.deal(0, 495, 3.0).unwrap();
+        assert!(t.seat_of(1).is_none(), "the leaver is not dealt in again");
+        assert_eq!(t.view().seats.len(), 1);
     }
 
     #[test]
@@ -618,7 +647,11 @@ mod tests {
         t.leave(0, 1.0);
         t.leave(1, 1.0);
         assert_eq!(t.phase, Phase::Over);
-        assert!(t.is_empty());
+        let view = t.view();
+        assert!(view.seats.iter().all(|s| s.leaving && matches!(s.steps.last(), Some(Step::Settle { .. }))), "the last view carries every leaver's settling");
+        assert!(!t.is_empty(), "kept for the last view");
+        t.drop_settled_leavers();
+        assert!(t.is_empty(), "empty once the settling was told");
         assert!(t.take_dirty());
     }
 
